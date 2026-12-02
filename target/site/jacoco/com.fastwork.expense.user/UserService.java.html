@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>UserService.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">personal-expense-api</a> &gt; <a href="index.source.html" class="el_package">com.fastwork.expense.user</a> &gt; <span class="el_source">UserService.java</span></div><h1>UserService.java</h1><pre class="source lang-java linenums">package com.fastwork.expense.user;
+
+import java.time.ZoneId;
+import java.util.Locale;
+
+import org.slf4j.Marker;
+import org.slf4j.MarkerFactory;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.fastwork.expense.auth.SessionInvalidator;
+import com.fastwork.expense.common.ApiException;
+import com.fastwork.expense.common.AuditLog;
+import com.fastwork.expense.common.UuidV7;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+@Service
+@RequiredArgsConstructor
+<span class="fc" id="L22">@Slf4j</span>
+public class UserService {
+
+    public static final int MIN_PASSWORD_LENGTH = 12;
+
+    /** Marker log khusus auth, konsisten dengan AuthService dan PasswordResetService. */
+<span class="fc" id="L28">    private static final Marker AUTH_MARKER = MarkerFactory.getMarker(&quot;AUTH&quot;);</span>
+
+    private final UserRepository userRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final SessionInvalidator sessionInvalidator;
+
+    @Transactional
+    public User createUser(String email, String rawPassword) {
+<span class="fc" id="L36">        String normalized = normalizeEmail(email);</span>
+<span class="fc" id="L37">        validatePassword(rawPassword);</span>
+<span class="fc bfc" id="L38" title="All 2 branches covered.">        if (userRepository.findByEmail(normalized).isPresent()) {</span>
+<span class="fc" id="L39">            throw ApiException.conflict(&quot;Email sudah terdaftar&quot;);</span>
+        }
+<span class="fc" id="L41">        return userRepository.save(</span>
+                new User(
+<span class="fc" id="L43">                        UuidV7.random(),</span>
+                        normalized,
+<span class="fc" id="L45">                        passwordEncoder.encode(rawPassword),</span>
+                        UserRole.OWNER));
+    }
+
+    /**
+     * Mengganti password milik pengguna yang sedang masuk. Setelah hash baru tersimpan, seluruh
+     * sesi lain milik pengguna ini ikut diakhiri; sesi yang sedang aktif dikecualikan agar pengguna
+     * tidak kehilangan aksesnya sendiri. Id sesi yang dikecualikan adalah id LAMA — pemanggil
+     * memutar id sesinya sendiri setelah method ini selesai.
+     */
+    @Transactional
+    public void changePassword(
+            User user, String currentPassword, String newPassword, String currentSessionId) {
+<span class="fc" id="L58">        validatePassword(newPassword);</span>
+<span class="fc bfc" id="L59" title="All 2 branches covered.">        if (!passwordEncoder.matches(currentPassword, user.getPasswordHash())) {</span>
+<span class="fc" id="L60">            throw ApiException.badRequest(&quot;INVALID_CREDENTIALS&quot;, &quot;Password lama salah&quot;);</span>
+        }
+<span class="fc" id="L62">        user.setPasswordHash(passwordEncoder.encode(newPassword));</span>
+<span class="fc" id="L63">        userRepository.saveAndFlush(user);</span>
+<span class="fc" id="L64">        int sessions = sessionInvalidator.invalidateOthers(user.getEmail(), currentSessionId);</span>
+<span class="fc" id="L65">        log.info(</span>
+                AUTH_MARKER,
+                &quot;Password diganti: userId={}, email={}, sessionsInvalidated={}&quot;,
+<span class="fc" id="L68">                user.getId(),</span>
+<span class="fc" id="L69">                AuditLog.maskEmail(user.getEmail()),</span>
+<span class="fc" id="L70">                sessions);</span>
+<span class="fc" id="L71">    }</span>
+
+    @Transactional
+    public void setPassword(User user, String newPassword) {
+<span class="fc" id="L75">        validatePassword(newPassword);</span>
+<span class="fc" id="L76">        user.setPasswordHash(passwordEncoder.encode(newPassword));</span>
+<span class="fc" id="L77">        userRepository.saveAndFlush(user);</span>
+<span class="fc" id="L78">    }</span>
+
+    @Transactional
+    public User updateProfile(User user, String timezone, Long dailyLimit, String displayName) {
+<span class="fc bfc" id="L82" title="All 2 branches covered.">        if (timezone != null) {</span>
+<span class="fc" id="L83">            validateTimezone(timezone);</span>
+<span class="fc" id="L84">            user.setTimezone(timezone);</span>
+        }
+<span class="fc bfc" id="L86" title="All 2 branches covered.">        if (dailyLimit != null) {</span>
+<span class="fc" id="L87">            user.setDailyLimit(dailyLimit);</span>
+        }
+<span class="fc bfc" id="L89" title="All 2 branches covered.">        if (displayName != null) {</span>
+<span class="fc bfc" id="L90" title="All 2 branches covered.">            user.setDisplayName(displayName.isBlank() ? null : displayName.trim());</span>
+        }
+<span class="fc" id="L92">        return userRepository.saveAndFlush(user);</span>
+    }
+
+    public static String normalizeEmail(String email) {
+<span class="fc bfc" id="L96" title="All 4 branches covered.">        if (email == null || email.isBlank()) {</span>
+<span class="fc" id="L97">            throw ApiException.badRequest(&quot;INVALID_EMAIL&quot;, &quot;Email wajib diisi&quot;);</span>
+        }
+<span class="fc" id="L99">        return email.trim().toLowerCase(Locale.ROOT);</span>
+    }
+
+    public static void validatePassword(String rawPassword) {
+<span class="fc bfc" id="L103" title="All 4 branches covered.">        if (rawPassword == null || rawPassword.length() &lt; MIN_PASSWORD_LENGTH) {</span>
+<span class="fc" id="L104">            throw ApiException.badRequest(</span>
+                    &quot;WEAK_PASSWORD&quot;, &quot;Password minimal &quot; + MIN_PASSWORD_LENGTH + &quot; karakter&quot;);
+        }
+<span class="fc" id="L107">    }</span>
+
+    public static void validateTimezone(String timezone) {
+<span class="fc bfc" id="L110" title="All 4 branches covered.">        if (timezone == null || timezone.isBlank()) {</span>
+<span class="fc" id="L111">            throw ApiException.badRequest(&quot;INVALID_TIMEZONE&quot;, &quot;Zona waktu wajib diisi&quot;);</span>
+        }
+        try {
+<span class="fc" id="L114">            ZoneId.of(timezone);</span>
+<span class="fc" id="L115">        } catch (RuntimeException ex) {</span>
+<span class="fc" id="L116">            throw ApiException.badRequest(</span>
+                    &quot;INVALID_TIMEZONE&quot;, &quot;Zona waktu tidak dikenal: &quot; + timezone);
+<span class="fc" id="L118">        }</span>
+<span class="fc" id="L119">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.13.202504020838</span></div></body></html>

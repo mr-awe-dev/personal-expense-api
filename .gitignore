@@ -1,5 +1,0 @@
-.env
-target/
-*.log
-!.mvn/
-!.mvn/wrapper/

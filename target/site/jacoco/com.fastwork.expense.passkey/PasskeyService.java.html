@@ -1,0 +1,418 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>PasskeyService.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">personal-expense-api</a> &gt; <a href="index.source.html" class="el_package">com.fastwork.expense.passkey</a> &gt; <span class="el_source">PasskeyService.java</span></div><h1>PasskeyService.java</h1><pre class="source lang-java linenums">package com.fastwork.expense.passkey;
+
+import static com.fastwork.expense.passkey.PasskeyCredentialRepository.uuidToBytes;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
+
+import org.slf4j.MDC;
+import org.slf4j.Marker;
+import org.slf4j.MarkerFactory;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.context.SecurityContextRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.fastwork.expense.auth.LoginRateLimiter;
+import com.fastwork.expense.auth.LoginResponse;
+import com.fastwork.expense.common.ApiException;
+import com.fastwork.expense.common.AuditLog;
+import com.fastwork.expense.common.UuidV7;
+import com.fastwork.expense.user.MeResponse;
+import com.fastwork.expense.user.PetPrincipal;
+import com.fastwork.expense.user.User;
+import com.fastwork.expense.user.UserRepository;
+import com.yubico.webauthn.AssertionRequest;
+import com.yubico.webauthn.AssertionResult;
+import com.yubico.webauthn.FinishAssertionOptions;
+import com.yubico.webauthn.FinishRegistrationOptions;
+import com.yubico.webauthn.RegistrationResult;
+import com.yubico.webauthn.RelyingParty;
+import com.yubico.webauthn.StartAssertionOptions;
+import com.yubico.webauthn.StartRegistrationOptions;
+import com.yubico.webauthn.data.AuthenticatorAttestationResponse;
+import com.yubico.webauthn.data.AuthenticatorAssertionResponse;
+import com.yubico.webauthn.data.AuthenticatorSelectionCriteria;
+import com.yubico.webauthn.data.ClientAssertionExtensionOutputs;
+import com.yubico.webauthn.data.ClientRegistrationExtensionOutputs;
+import com.yubico.webauthn.data.PublicKeyCredential;
+import com.yubico.webauthn.data.PublicKeyCredentialCreationOptions;
+import com.yubico.webauthn.data.ResidentKeyRequirement;
+import com.yubico.webauthn.data.UserIdentity;
+import com.yubico.webauthn.data.UserVerificationRequirement;
+import com.yubico.webauthn.exception.AssertionFailedException;
+import com.yubico.webauthn.exception.RegistrationFailedException;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * Sesi WebAuthn: pendaftaran passkey (dalam sesi login, kartu Pengaturan) dan
+ * login sekali-tap tanpa email (resident key). Challenge/opsi disimpan sebagai
+ * atribut HTTP session (Spring Session JDBC) agar aman restart dan tidak bisa
+ * dimanipulasi klien. Setelah login sukses, sesi anonim diputar id-nya
+ * (tandingan proteksi session fixation) lalu diisi SecurityContext pengguna.
+ */
+@Service
+@RequiredArgsConstructor
+<span class="fc" id="L67">@Slf4j</span>
+public class PasskeyService {
+
+    static final String SESSION_KEY_REGISTRATION = &quot;PASSKEY_REGISTRATION_OPTIONS&quot;;
+    static final String SESSION_KEY_ASSERTION = &quot;PASSKEY_ASSERTION_REQUEST&quot;;
+    static final long CHALLENGE_TTL_MS = 5 * 60 * 1000L;
+    static final String SESSION_KEY_ASSERTION_ISSUED_AT = &quot;PASSKEY_ASSERTION_ISSUED_AT&quot;;
+    static final String SESSION_KEY_REGISTRATION_ISSUED_AT = &quot;PASSKEY_REGISTRATION_ISSUED_AT&quot;;
+
+<span class="fc" id="L76">    private static final Marker AUTH_MARKER = MarkerFactory.getMarker(&quot;AUTH&quot;);</span>
+<span class="fc" id="L77">    private static final Marker LOGIN_SUCCESS_MARKER = MarkerFactory.getMarker(&quot;LOGIN_SUCCESS&quot;);</span>
+<span class="fc" id="L78">    private static final Marker LOGIN_FAILURE_MARKER = MarkerFactory.getMarker(&quot;LOGIN_FAILURE&quot;);</span>
+
+    private final WebAuthnServer webAuthnServer;
+    private final WebAuthnProperties properties;
+    private final PasskeyRepository passkeys;
+    private final UserRepository users;
+    private final SecurityContextRepository securityContextRepository;
+    private final LoginRateLimiter rateLimiter;
+
+    // ---------- Pendaftaran (pengguna sudah masuk) ----------
+
+    public String createRegistrationOptions(User user, HttpServletRequest request)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+<span class="fc" id="L91">        requireEnabled();</span>
+<span class="fc" id="L92">        RelyingParty party = webAuthnServer.get();</span>
+<span class="fc" id="L93">        PublicKeyCredentialCreationOptions options =</span>
+<span class="fc" id="L94">                party.startRegistration(</span>
+<span class="fc" id="L95">                        StartRegistrationOptions.builder()</span>
+<span class="fc" id="L96">                                .user(UserIdentity.builder()</span>
+<span class="fc" id="L97">                                        .name(user.getEmail())</span>
+<span class="fc" id="L98">                                        .displayName(displayNameOf(user))</span>
+<span class="fc" id="L99">                                        .id(uuidToBytes(user.getId()))</span>
+<span class="fc" id="L100">                                        .build())</span>
+                                // Resident key = passkey: dipakai login tanpa perlu email.
+<span class="fc" id="L102">                                .authenticatorSelection(AuthenticatorSelectionCriteria.builder()</span>
+<span class="fc" id="L103">                                        .residentKey(ResidentKeyRequirement.REQUIRED)</span>
+<span class="fc" id="L104">                                        .userVerification(UserVerificationRequirement.REQUIRED)</span>
+<span class="fc" id="L105">                                        .build())</span>
+<span class="fc" id="L106">                                .build());</span>
+<span class="fc" id="L107">        request.getSession(true).setAttribute(SESSION_KEY_REGISTRATION, options.toJson());</span>
+<span class="fc" id="L108">        request.getSession(true)</span>
+<span class="fc" id="L109">                .setAttribute(SESSION_KEY_REGISTRATION_ISSUED_AT, System.currentTimeMillis());</span>
+<span class="fc" id="L110">        log.info(</span>
+                AUTH_MARKER,
+                &quot;Passkey registration started: userId={}, email={}&quot;,
+<span class="fc" id="L113">                user.getId(),</span>
+<span class="fc" id="L114">                maskEmail(user.getEmail()));</span>
+<span class="fc" id="L115">        return options.toCredentialsCreateJson();</span>
+    }
+
+    @Transactional
+    public PasskeyDto completeRegistration(User user, String body, HttpServletRequest request) {
+<span class="fc" id="L120">        requireEnabled();</span>
+<span class="fc" id="L121">        HttpSession session = request.getSession(false);</span>
+        Long issuedAt =
+<span class="fc bfc" id="L123" title="All 2 branches covered.">                session == null</span>
+<span class="fc" id="L124">                        ? null</span>
+<span class="fc" id="L125">                        : (Long) session.getAttribute(SESSION_KEY_REGISTRATION_ISSUED_AT);</span>
+        String storedOptions =
+<span class="fc bfc" id="L127" title="All 2 branches covered.">                session == null ? null : (String) session.getAttribute(SESSION_KEY_REGISTRATION);</span>
+
+        // Burn sebelum verifikasi.
+<span class="fc bfc" id="L130" title="All 2 branches covered.">        if (session != null) {</span>
+<span class="fc" id="L131">            session.removeAttribute(SESSION_KEY_REGISTRATION);</span>
+<span class="fc" id="L132">            session.removeAttribute(SESSION_KEY_REGISTRATION_ISSUED_AT);</span>
+        }
+
+<span class="fc bfc" id="L135" title="All 2 branches covered.">        if (storedOptions == null) {</span>
+<span class="fc" id="L136">            throw ApiException.badRequest(&quot;PASSKEY_INCOMPLETE&quot;, &quot;Pendaftaran passkey belum dimulai&quot;);</span>
+        }
+<span class="fc bfc" id="L138" title="All 4 branches covered.">        if (issuedAt == null || System.currentTimeMillis() - issuedAt &gt; CHALLENGE_TTL_MS) {</span>
+<span class="fc" id="L139">            throw ApiException.badRequest(</span>
+                    &quot;PASSKEY_INCOMPLETE&quot;, &quot;Pendaftaran passkey sudah kedaluwarsa. Coba lagi.&quot;);
+        }
+        PublicKeyCredential&lt;AuthenticatorAttestationResponse, ClientRegistrationExtensionOutputs&gt;
+<span class="fc" id="L143">                credential = parseRegistrationResponse(body);</span>
+<span class="fc" id="L144">        RelyingParty party = webAuthnServer.get();</span>
+
+        RegistrationResult result;
+        try {
+<span class="fc" id="L148">            result =</span>
+<span class="fc" id="L149">                    party.finishRegistration(</span>
+<span class="fc" id="L150">                            FinishRegistrationOptions.builder()</span>
+<span class="fc" id="L151">                                    .request(</span>
+<span class="fc" id="L152">                                            parseStoredRegistrationOptions(storedOptions))</span>
+<span class="fc" id="L153">                                    .response(credential)</span>
+<span class="fc" id="L154">                                    .build());</span>
+<span class="fc" id="L155">        } catch (RegistrationFailedException ex) {</span>
+<span class="fc" id="L156">            log.warn(</span>
+                    LOGIN_FAILURE_MARKER,
+                    &quot;Passkey registration failed: userId={}, reason={}&quot;,
+<span class="fc" id="L159">                    user.getId(),</span>
+<span class="fc" id="L160">                    ex.getMessage());</span>
+<span class="fc" id="L161">            throw ApiException.badRequest(&quot;PASSKEY_VERIFY_FAILED&quot;, &quot;Verifikasi passkey gagal&quot;);</span>
+<span class="fc" id="L162">        }</span>
+
+<span class="fc" id="L164">        session.removeAttribute(SESSION_KEY_REGISTRATION);</span>
+<span class="fc" id="L165">        byte[] credentialIdBytes = result.getKeyId().getId().getBytes();</span>
+<span class="fc bfc" id="L166" title="All 2 branches covered.">        if (passkeys.findByCredentialId(credentialIdBytes).isPresent()) {</span>
+<span class="fc" id="L167">            throw ApiException.conflict(&quot;Passkey sudah terdaftar&quot;);</span>
+        }
+<span class="fc" id="L169">        Passkey row =</span>
+                new Passkey(
+<span class="fc" id="L171">                        UuidV7.random(),</span>
+<span class="fc" id="L172">                        user.getId(),</span>
+                        credentialIdBytes,
+<span class="fc" id="L174">                        result.getPublicKeyCose().getBytes());</span>
+<span class="fc" id="L175">        row.setAlg(PasskeyCredentialRepository.algFromCose(result.getPublicKeyCose().getBytes()));</span>
+<span class="fc" id="L176">        row.setSignatureCount(result.getSignatureCount());</span>
+<span class="fc" id="L177">        row.setBackupEligible(result.isBackupEligible());</span>
+<span class="fc" id="L178">        row.setBackupState(result.isBackedUp());</span>
+<span class="fc" id="L179">        row.setDiscoverable(result.isDiscoverable().orElse(true));</span>
+<span class="fc" id="L180">        row.setTransports(</span>
+<span class="fc" id="L181">                PasskeyCredentialRepository.transportsToString(</span>
+<span class="fc" id="L182">                        credential.getResponse().getTransports()));</span>
+<span class="fc" id="L183">        passkeys.save(row);</span>
+<span class="fc" id="L184">        log.info(</span>
+                AUTH_MARKER,
+                &quot;Passkey registered: userId={}, discoverable={}, backupEligible={}&quot;,
+<span class="fc" id="L187">                user.getId(),</span>
+<span class="fc" id="L188">                row.getDiscoverable(),</span>
+<span class="fc" id="L189">                row.getBackupEligible());</span>
+<span class="fc" id="L190">        return PasskeyDto.from(row, FALLBACK_LABEL);</span>
+    }
+
+    // ---------- Daftar &amp; hapus ----------
+
+    @Transactional(readOnly = true)
+    public List&lt;PasskeyDto&gt; list(UUID userId) {
+<span class="fc" id="L197">        requireEnabled();</span>
+<span class="fc" id="L198">        List&lt;PasskeyDto&gt; result = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L199" title="All 2 branches covered.">        for (Passkey row : passkeys.findByUserIdOrderByCreatedAtAsc(userId)) {</span>
+<span class="fc" id="L200">            result.add(PasskeyDto.from(row, FALLBACK_LABEL));</span>
+<span class="fc" id="L201">        }</span>
+<span class="fc" id="L202">        return result;</span>
+    }
+
+    public void delete(UUID userId, UUID passkeyId) {
+<span class="fc" id="L206">        requireEnabled();</span>
+<span class="fc" id="L207">        Passkey row =</span>
+                passkeys
+<span class="fc" id="L209">                        .findByIdAndUserId(passkeyId, userId)</span>
+<span class="fc" id="L210">                        .orElseThrow(() -&gt; ApiException.notFound(&quot;Passkey tidak ditemukan&quot;));</span>
+<span class="fc" id="L211">        passkeys.delete(row);</span>
+<span class="fc" id="L212">        log.info(AUTH_MARKER, &quot;Passkey deleted: userId={}, passkeyId={}&quot;, userId, passkeyId);</span>
+<span class="fc" id="L213">    }</span>
+
+    // ---------- Login sekali-tap (tanpa email, anonim) ----------
+
+    public String createLoginOptions(HttpServletRequest request)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+<span class="fc" id="L219">        requireEnabled();</span>
+<span class="fc" id="L220">        rateLimiter.assertAttemptAllowedFor(null, &quot;passkey-options&quot;);</span>
+<span class="fc" id="L221">        RelyingParty party = webAuthnServer.get();</span>
+        // User verification wajib: passkey tanpa biometrik/PIN ditolak server.
+<span class="fc" id="L223">        AssertionRequest assertion =</span>
+<span class="fc" id="L224">                party.startAssertion(</span>
+<span class="fc" id="L225">                        StartAssertionOptions.builder()</span>
+<span class="fc" id="L226">                                .userVerification(UserVerificationRequirement.REQUIRED)</span>
+<span class="fc" id="L227">                                .build());</span>
+<span class="fc" id="L228">        HttpSession session = request.getSession(true);</span>
+<span class="fc" id="L229">        session.setAttribute(SESSION_KEY_ASSERTION, assertion.toJson());</span>
+<span class="fc" id="L230">        session.setAttribute(SESSION_KEY_ASSERTION_ISSUED_AT, System.currentTimeMillis());</span>
+<span class="fc" id="L231">        return assertion.toCredentialsGetJson();</span>
+    }
+
+    @Transactional
+    public LoginResponse login(
+            String body, HttpServletRequest request, HttpServletResponse response) {
+<span class="fc" id="L237">        requireEnabled();</span>
+        // IP hanya telemetri: bukan kunci bucket rate limiter (header proxy bisa dipalsukan).
+<span class="fc" id="L239">        String ip = AuditLog.clientIp(request);</span>
+<span class="fc" id="L240">        log.info(AUTH_MARKER, &quot;Passkey login attempt: ip={}&quot;, ip);</span>
+<span class="fc" id="L241">        rateLimiter.assertAttemptAllowedFor(null, &quot;passkey-login&quot;);</span>
+
+<span class="fc" id="L243">        HttpSession session = request.getSession(false);</span>
+        Long issuedAt =
+<span class="fc bfc" id="L245" title="All 2 branches covered.">                session == null ? null : (Long) session.getAttribute(SESSION_KEY_ASSERTION_ISSUED_AT);</span>
+        String storedRequest =
+<span class="fc bfc" id="L247" title="All 2 branches covered.">                session == null ? null : (String) session.getAttribute(SESSION_KEY_ASSERTION);</span>
+
+        // Burn challenge sebelum verifikasi (sekali pakai untuk hasil apa pun).
+<span class="fc bfc" id="L250" title="All 2 branches covered.">        if (session != null) {</span>
+<span class="fc" id="L251">            session.removeAttribute(SESSION_KEY_ASSERTION);</span>
+<span class="fc" id="L252">            session.removeAttribute(SESSION_KEY_ASSERTION_ISSUED_AT);</span>
+        }
+
+<span class="fc bfc" id="L255" title="All 2 branches covered.">        if (storedRequest == null) {</span>
+<span class="fc" id="L256">            throw ApiException.badRequest(&quot;PASSKEY_INCOMPLETE&quot;, &quot;Login passkey belum dimulai&quot;);</span>
+        }
+<span class="fc bfc" id="L258" title="All 4 branches covered.">        if (issuedAt == null || System.currentTimeMillis() - issuedAt &gt; CHALLENGE_TTL_MS) {</span>
+<span class="fc" id="L259">            throw ApiException.badRequest(</span>
+                    &quot;PASSKEY_INCOMPLETE&quot;, &quot;Login passkey sudah kedaluwarsa. Coba lagi.&quot;);
+        }
+<span class="fc" id="L262">        AssertionRequest assertionRequest = parseStoredAssertionRequest(storedRequest);</span>
+        PublicKeyCredential&lt;AuthenticatorAssertionResponse, ClientAssertionExtensionOutputs&gt;
+<span class="fc" id="L264">                credential = parseAssertionResponse(body);</span>
+
+        AssertionResult result;
+        try {
+<span class="fc" id="L268">            result =</span>
+                    webAuthnServer
+<span class="fc" id="L270">                            .get()</span>
+<span class="fc" id="L271">                            .finishAssertion(</span>
+<span class="fc" id="L272">                                    FinishAssertionOptions.builder()</span>
+<span class="fc" id="L273">                                            .request(assertionRequest)</span>
+<span class="fc" id="L274">                                            .response(credential)</span>
+<span class="fc" id="L275">                                            .build());</span>
+<span class="fc" id="L276">        } catch (AssertionFailedException ex) {</span>
+<span class="fc" id="L277">            log.warn(</span>
+                    LOGIN_FAILURE_MARKER,
+                    &quot;Passkey login failed (signature invalid): reason={}&quot;,
+<span class="fc" id="L280">                    ex.getMessage());</span>
+<span class="fc" id="L281">            throw ApiException.unauthorized(&quot;Verifikasi passkey gagal&quot;);</span>
+<span class="fc" id="L282">        }</span>
+<span class="fc bfc" id="L283" title="All 2 branches covered.">        if (!result.isSuccess()) {</span>
+<span class="fc" id="L284">            log.warn(LOGIN_FAILURE_MARKER, &quot;Passkey login failed (assertion rejected)&quot;);</span>
+<span class="fc" id="L285">            throw ApiException.unauthorized(&quot;Verifikasi passkey gagal&quot;);</span>
+        }
+
+<span class="fc" id="L288">        User user =</span>
+                users
+<span class="fc" id="L290">                        .findByEmail(usernameOf(result))</span>
+<span class="fc" id="L291">                        .filter(User::isActive)</span>
+<span class="fc" id="L292">                        .orElse(null);</span>
+<span class="fc bfc" id="L293" title="All 2 branches covered.">        if (user == null) {</span>
+<span class="fc" id="L294">            log.warn(</span>
+                    LOGIN_FAILURE_MARKER,
+                    &quot;Passkey login failed (user unknown/inactive): owner={}&quot;,
+<span class="fc" id="L297">                    maskEmail(usernameOf(result)));</span>
+<span class="fc" id="L298">            throw ApiException.unauthorized(&quot;Passkey tidak dapat dipakai untuk masuk&quot;);</span>
+        }
+
+        // Baris wajib ada: pemilik kredensial sudah lolos lookup di repositori.
+<span class="fc" id="L302">        Passkey row =</span>
+                passkeys
+<span class="fc" id="L304">                        .findByCredentialId(result.getCredentialId().getBytes())</span>
+<span class="fc" id="L305">                        .orElse(null);</span>
+<span class="fc bfc" id="L306" title="All 2 branches covered.">        if (row != null) {</span>
+<span class="fc" id="L307">            row.setSignatureCount(result.getSignatureCount());</span>
+<span class="fc" id="L308">            row.setBackupState(result.isBackedUp());</span>
+<span class="fc" id="L309">            row.setLastUsedAt(Instant.now());</span>
+<span class="fc" id="L310">            passkeys.save(row);</span>
+        }
+<span class="fc" id="L312">        rateLimiter.recordSuccess(result.getUsername(), &quot;passkey-login&quot;);</span>
+
+        // Sesi anonim pembawa challenge tidak boleh dibawa ke sesi terautentikasi.
+<span class="fc" id="L315">        session.removeAttribute(SESSION_KEY_ASSERTION);</span>
+<span class="fc" id="L316">        request.changeSessionId();</span>
+
+<span class="fc" id="L318">        establishSession(user, request, response);</span>
+<span class="fc" id="L319">        MDC.put(&quot;userId&quot;, String.valueOf(user.getId()));</span>
+
+        // Id sesi adalah kredensial bearer: jangan pernah ditulis mentah ke log.
+<span class="fc" id="L322">        log.info(</span>
+                LOGIN_SUCCESS_MARKER,
+                &quot;Login successful via passkey: userId={}, email={}, ip={}, sessionFingerprint={}&quot;,
+<span class="fc" id="L325">                user.getId(),</span>
+<span class="fc" id="L326">                maskEmail(user.getEmail()),</span>
+                ip,
+<span class="fc" id="L328">                AuditLog.fingerprint(request.getSession(false).getId()));</span>
+
+<span class="fc" id="L330">        return new LoginResponse(MeResponse.from(user));</span>
+    }
+
+    // ---------- Helper ----------
+
+    private void establishSession(
+            User user, HttpServletRequest request, HttpServletResponse response) {
+<span class="fc" id="L337">        PetPrincipal principal = new PetPrincipal(user);</span>
+<span class="fc" id="L338">        SecurityContext context = SecurityContextHolder.createEmptyContext();</span>
+<span class="fc" id="L339">        context.setAuthentication(</span>
+<span class="fc" id="L340">                UsernamePasswordAuthenticationToken.authenticated(</span>
+<span class="fc" id="L341">                        principal, null, principal.getAuthorities()));</span>
+<span class="fc" id="L342">        SecurityContextHolder.setContext(context);</span>
+<span class="fc" id="L343">        request.getSession(true);</span>
+<span class="fc" id="L344">        securityContextRepository.saveContext(context, request, response);</span>
+<span class="fc" id="L345">    }</span>
+
+    private void requireEnabled() {
+<span class="fc bfc" id="L348" title="All 2 branches covered.">        if (!properties.isEnabled()) {</span>
+<span class="fc" id="L349">            throw ApiException.notFound(&quot;Fitur passkey tidak aktif&quot;);</span>
+        }
+<span class="fc" id="L351">    }</span>
+
+    private static String usernameOf(AssertionResult result) {
+<span class="fc" id="L354">        String username = result.getUsername();</span>
+<span class="fc bfc" id="L355" title="All 2 branches covered.">        return username == null ? &quot;&quot; : username.trim();</span>
+    }
+
+    private static String displayNameOf(User user) {
+<span class="fc bfc" id="L359" title="All 4 branches covered.">        if (user.getDisplayName() == null || user.getDisplayName().isBlank()) {</span>
+<span class="fc" id="L360">            return user.getEmail();</span>
+        }
+<span class="fc" id="L362">        return user.getDisplayName();</span>
+    }
+
+    private static final String FALLBACK_LABEL = &quot;Perangkat ini&quot;;
+
+    private PublicKeyCredentialCreationOptions parseStoredRegistrationOptions(String json) {
+        try {
+<span class="fc" id="L369">            return PublicKeyCredentialCreationOptions.fromJson(json);</span>
+<span class="fc" id="L370">        } catch (com.fasterxml.jackson.core.JacksonException ex) {</span>
+<span class="fc" id="L371">            log.warn(&quot;Opsi pendaftaran tersimpan tidak bisa dibaca: {}&quot;, ex.getMessage());</span>
+<span class="fc" id="L372">            throw ApiException.badRequest(&quot;PASSKEY_INCOMPLETE&quot;, &quot;Pendaftaran passkey belum dimulai&quot;);</span>
+        }
+    }
+
+    private AssertionRequest parseStoredAssertionRequest(String json) {
+        try {
+<span class="fc" id="L378">            return AssertionRequest.fromJson(json);</span>
+<span class="fc" id="L379">        } catch (com.fasterxml.jackson.core.JacksonException ex) {</span>
+<span class="fc" id="L380">            log.warn(&quot;Permintaan assertion tersimpan tidak bisa dibaca: {}&quot;, ex.getMessage());</span>
+<span class="fc" id="L381">            throw ApiException.badRequest(&quot;PASSKEY_INCOMPLETE&quot;, &quot;Login passkey belum dimulai&quot;);</span>
+        }
+    }
+
+    private PublicKeyCredential&lt;
+                    AuthenticatorAttestationResponse, ClientRegistrationExtensionOutputs&gt;
+            parseRegistrationResponse(String body) {
+        try {
+<span class="fc" id="L389">            return PublicKeyCredential.parseRegistrationResponseJson(body);</span>
+<span class="fc" id="L390">        } catch (IOException | IllegalArgumentException ex) {</span>
+<span class="fc" id="L391">            log.warn(&quot;Body registrasi passkey tidak valid: {}&quot;, ex.getMessage());</span>
+<span class="fc" id="L392">            throw ApiException.badRequest(&quot;PASSKEY_INVALID&quot;, &quot;Data passkey tidak valid&quot;);</span>
+        }
+    }
+
+    private PublicKeyCredential&lt;
+                    AuthenticatorAssertionResponse, ClientAssertionExtensionOutputs&gt;
+            parseAssertionResponse(String body) {
+        try {
+<span class="fc" id="L400">            return PublicKeyCredential.parseAssertionResponseJson(body);</span>
+<span class="fc" id="L401">        } catch (IOException | IllegalArgumentException ex) {</span>
+<span class="fc" id="L402">            log.warn(&quot;Body assertion passkey tidak valid: {}&quot;, ex.getMessage());</span>
+<span class="fc" id="L403">            throw ApiException.badRequest(&quot;PASSKEY_INVALID&quot;, &quot;Data passkey tidak valid&quot;);</span>
+        }
+    }
+
+    static String maskEmail(String email) {
+<span class="fc bfc" id="L408" title="All 4 branches covered.">        if (email == null || !email.contains(&quot;@&quot;)) {</span>
+<span class="fc" id="L409">            return &quot;***&quot;;</span>
+        }
+<span class="fc" id="L411">        int at = email.indexOf(&quot;@&quot;);</span>
+<span class="fc bfc" id="L412" title="All 2 branches covered.">        if (at &lt;= 1) {</span>
+<span class="fc" id="L413">            return &quot;***&quot; + email.substring(at);</span>
+        }
+<span class="fc" id="L415">        return email.charAt(0) + &quot;***&quot; + email.substring(at);</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.13.202504020838</span></div></body></html>

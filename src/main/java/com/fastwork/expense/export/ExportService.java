@@ -2,7 +2,6 @@ package com.fastwork.expense.export;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.List;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.RowMapper;
@@ -14,11 +13,9 @@ import com.fastwork.expense.user.User;
 import com.fastwork.expense.user.UserRepository;
 
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 
 @Service
 @RequiredArgsConstructor
-@Slf4j
 public class ExportService {
 
     private static final String ORDER_CREATED =
@@ -44,7 +41,10 @@ public class ExportService {
         BackupFile.BackupProfile profile =
                 new BackupFile.BackupProfile(
                         user.getDisplayName(), user.getTimezone(), user.getDailyLimit());
-        List<BackupFile.BackupCategory> categories =
+        return new BackupFile(
+                1,
+                java.time.Instant.now(),
+                profile,
                 jdbcClient
                         .sql(
                                 """
@@ -53,8 +53,7 @@ public class ExportService {
                                         + ORDER_CREATED)
                         .param("userId", userId)
                         .query(CATEGORY_MAPPER)
-                        .list();
-        List<BackupFile.BackupTransaction> transactions =
+                        .list(),
                 jdbcClient
                         .sql(
                                 """
@@ -64,8 +63,7 @@ public class ExportService {
                                         + ORDER_CREATED)
                         .param("userId", userId)
                         .query(TRANSACTION_MAPPER)
-                        .list();
-        List<BackupFile.BackupBudget> budgets =
+                        .list(),
                 jdbcClient
                         .sql(
                                 """
@@ -74,8 +72,7 @@ public class ExportService {
                                         + ORDER_CREATED)
                         .param("userId", userId)
                         .query(BUDGET_MAPPER)
-                        .list();
-        List<BackupFile.BackupClosing> closings =
+                        .list(),
                 jdbcClient
                         .sql(
                                 """
@@ -85,16 +82,7 @@ public class ExportService {
                                         + ORDER_CLOSED)
                         .param("userId", userId)
                         .query(CLOSING_MAPPER)
-                        .list();
-        log.info(
-                "Export backup: userId={}, kategori={}, transaksi={}, budget={}, arsip={}",
-                userId,
-                categories.size(),
-                transactions.size(),
-                budgets.size(),
-                closings.size());
-        return new BackupFile(1, java.time.Instant.now(), profile, categories, transactions,
-                budgets, closings);
+                        .list());
     }
 
     private static BackupFile.BackupCategory mapCategory(ResultSet rs, int rowNum)

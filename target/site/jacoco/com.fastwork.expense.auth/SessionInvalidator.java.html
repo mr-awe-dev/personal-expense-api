@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>SessionInvalidator.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">personal-expense-api</a> &gt; <a href="index.source.html" class="el_package">com.fastwork.expense.auth</a> &gt; <span class="el_source">SessionInvalidator.java</span></div><h1>SessionInvalidator.java</h1><pre class="source lang-java linenums">package com.fastwork.expense.auth;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+import lombok.RequiredArgsConstructor;
+
+/**
+ * Mengakhiri sesi JDBC milik satu principal. Tabel SPRING_SESSION menyimpan SESSION_ID mentah
+ * (CHAR(36)) dan PRINCIPAL_NAME sebagai indeks, jadi penghapusan cukup lewat SQL.
+ */
+@Component
+@RequiredArgsConstructor
+public class SessionInvalidator {
+
+    private final JdbcClient jdbcClient;
+
+    /** Menghapus seluruh sesi milik principal. */
+    public int invalidateAll(String principal) {
+<span class="fc" id="L20">        return jdbcClient</span>
+<span class="fc" id="L21">                .sql(&quot;delete from SPRING_SESSION where PRINCIPAL_NAME = :principal&quot;)</span>
+<span class="fc" id="L22">                .param(&quot;principal&quot;, principal)</span>
+<span class="fc" id="L23">                .update();</span>
+    }
+
+    /**
+     * Menghapus seluruh sesi milik principal kecuali sesi yang sedang aktif. Sesi aktif dipakai
+     * {@code null} atau kosong berarti tidak ada yang dikecualikan.
+     */
+    public int invalidateOthers(String principal, String keepSessionId) {
+<span class="fc bfc" id="L31" title="All 4 branches covered.">        if (keepSessionId == null || keepSessionId.isBlank()) {</span>
+<span class="fc" id="L32">            return invalidateAll(principal);</span>
+        }
+<span class="fc" id="L34">        return jdbcClient</span>
+<span class="fc" id="L35">                .sql(</span>
+                        &quot;delete from SPRING_SESSION where PRINCIPAL_NAME = :principal&quot;
+                                + &quot; and SESSION_ID &lt;&gt; :keep&quot;)
+<span class="fc" id="L38">                .param(&quot;principal&quot;, principal)</span>
+<span class="fc" id="L39">                .param(&quot;keep&quot;, keepSessionId)</span>
+<span class="fc" id="L40">                .update();</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.13.202504020838</span></div></body></html>
